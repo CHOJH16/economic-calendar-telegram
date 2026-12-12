@@ -2,8 +2,9 @@ name: 매일 경제 캘린더 알림
 
 on:
   schedule:
-    - cron: "55 6 * * *"
-      timezone: "Asia/Seoul"
+    # UTC 21:35 = 한국시간(KST) 오전 06:35
+    # (GitHub Actions 대기열 지연 및 API 재시도 시간을 고려해 25분 여유 확보)
+    - cron: "35 21 * * *"
   workflow_dispatch:
 
 permissions:
@@ -16,7 +17,7 @@ concurrency:
 jobs:
   send-calendar:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
 
     steps:
       - name: 저장소 파일 가져오기
@@ -43,5 +44,5 @@ jobs:
           git config user.email "economic-calendar-bot@users.noreply.github.com"
           git add .heartbeat
           git diff --cached --quiet || git commit -m "자동 실행 상태 기록"
-          git pull --rebase
+          git pull --rebase --autostash
           git push
