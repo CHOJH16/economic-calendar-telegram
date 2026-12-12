@@ -21,6 +21,8 @@ PARSE_API_URL = (
     "get_calendar"
 )
 
+RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
+
 
 # ─────────────────────────────────────
 # 인베스팅 주요 24개 국가
@@ -64,7 +66,7 @@ COUNTRY_INFO = {
     29: ("AR", "🇦🇷"),
     25: ("AU", "🇦🇺"),
     32: ("BR", "🇧🇷"),
-    6: ("CA", "캐나다"),
+    6: ("CA", "🇨🇦"),
     37: ("CN", "🇨🇳"),
     36: ("SG", "🇸🇬"),
     26: ("ES", "🇪🇸"),
@@ -116,7 +118,7 @@ def get_required_env(name):
 
 
 # ─────────────────────────────────────
-# 오전 7시까지 기다리기
+# 오전 7시까지 기다리기 (데이터 준비 완료 후 호출)
 # ─────────────────────────────────────
 
 def wait_until_7_kst():
@@ -137,12 +139,10 @@ def wait_until_7_kst():
     )
 
     if now < target:
-        seconds = int((target - now).total_seconds())
-
+        seconds = (target - now).total_seconds()
         print(
-            f"한국시간 오전 7시까지 {seconds}초 기다립니다."
+            f"데이터 준비 완료. 한국시간 오전 7시 정각까지 {int(seconds)}초 대기합니다."
         )
-
         time.sleep(seconds)
 
 
@@ -169,12 +169,14 @@ def parse_utc_time(value):
 
 # ─────────────────────────────────────
 # Parse.bot 경제캘린더 가져오기
-# (최대 3회 자동 재시도 로직 추가)
+# (일시적 서버 오류 시 점진적 백오프로 최대 5회 재시도)
 # ─────────────────────────────────────
 
-def download_calendar(today, tomorrow, parse_api_key, max_retries=3):
+def download_calendar(today, tomorrow, parse_api_key, max_retries=5):
+    # KST 기준 오늘 00:00 ~ 내일 12:00는 UTC 기준 (어제 15:00 ~ 내일 03:00)이므로
+    # 어제 ~ 내일(3일)만 조회해도 모든 일정이 누락 없이 포함됨
     api_start = today - timedelta(days=1)
-    api_end = tomorrow + timedelta(days=1)
+    api_end = tomorrow
 
     params = {
         "start_date": api_start.isoformat(),
@@ -204,26 +206,43 @@ def download_calendar(today, tomorrow, parse_api_key, max_retries=3):
 
     body = None
 
-    # 외부 서버 지연 대응: 최대 3회 재시도
     for attempt in range(1, max_retries + 1):
         try:
             print(f"Parse.bot 데이터 요청 중... (시도 {attempt}/{max_retries})")
             with urllib.request.urlopen(
                 request,
-                timeout=120,  # 대기 시간을 120초로 넉넉하게 상향
+                timeout=120,
             ) as response:
                 body = response.read().decode("utf-8")
-            break  # 성공 시 루프 탈출
+            break
 
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as error:
-            print(f"[{attempt}/{max_retries}] 요청 실패 ({error})")
-            if attempt == max_retries:
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace").strip()[:200]
+            err_msg = f"HTTP {error.code} {error.reason}" + (
+                f" ({detail})" if detail else ""
+            )
+            print(f"[{attempt}/{max_retries}] 요청 실패: {err_msg}")
+
+            # 401/403 등 재시도해도 해결되지 않는 오류는 즉시 중단
+            if error.code not in RETRYABLE_HTTP_CODES or attempt == max_retries:
                 raise RuntimeError(
-                    f"Parse.bot 서버 응답 지연 (총 {max_retries}회 시도 실패): {error}"
+                    f"Parse.bot 서버 응답 오류 (총 {attempt}회 시도): {err_msg}"
                 ) from error
 
-            print("15초 후 다시 시도합니다...")
-            time.sleep(15)
+            wait_sec = 20 * attempt
+            print(f"{wait_sec}초 후 다시 시도합니다...")
+            time.sleep(wait_sec)
+
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            print(f"[{attempt}/{max_retries}] 네트워크/시간초과 실패: {error}")
+            if attempt == max_retries:
+                raise RuntimeError(
+                    f"Parse.bot 연결 지연 (총 {max_retries}회 시도 실패): {error}"
+                ) from error
+
+            wait_sec = 20 * attempt
+            print(f"{wait_sec}초 후 다시 시도합니다...")
+            time.sleep(wait_sec)
 
     try:
         result = json.loads(body)
@@ -296,6 +315,8 @@ def download_calendar(today, tomorrow, parse_api_key, max_retries=3):
         duplicate_key = (
             event.get("occurrence_id"),
             event.get("event_id"),
+            event.get("country_id"),
+            str(event.get("event_name") or "").strip(),
             event_time_kst.isoformat(),
         )
 
@@ -424,10 +445,10 @@ def make_messages(today, tomorrow, events):
 
 
 # ─────────────────────────────────────
-# 텔레그램 메시지 전송
+# 텔레그램 메시지 전송 (일시 오류 시 2회 재시도)
 # ─────────────────────────────────────
 
-def telegram_send(bot_token, chat_id, message):
+def telegram_send(bot_token, chat_id, message, max_retries=2):
     url = (
         f"https://api.telegram.org/"
         f"bot{bot_token}/sendMessage"
@@ -449,23 +470,37 @@ def telegram_send(bot_token, chat_id, message):
         },
     )
 
-    try:
-        with urllib.request.urlopen(
-            request,
-            timeout=30,
-        ) as response:
-            body = response.read().decode("utf-8")
+    body = None
 
-    except urllib.error.HTTPError as error:
-        error_body = error.read().decode(
-            "utf-8",
-            errors="replace",
-        )
+    for attempt in range(1, max_retries + 1):
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=30,
+            ) as response:
+                body = response.read().decode("utf-8")
+            break
 
-        raise RuntimeError(
-            f"텔레그램 HTTP 오류: "
-            f"{error.code} {error_body[:300]}"
-        ) from error
+        except urllib.error.HTTPError as error:
+            error_body = error.read().decode(
+                "utf-8",
+                errors="replace",
+            )
+            if error.code in RETRYABLE_HTTP_CODES and attempt < max_retries:
+                time.sleep(5)
+                continue
+            raise RuntimeError(
+                f"텔레그램 HTTP 오류: "
+                f"{error.code} {error_body[:300]}"
+            ) from error
+
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            if attempt < max_retries:
+                time.sleep(5)
+                continue
+            raise RuntimeError(
+                f"텔레그램 네트워크 오류: {error}"
+            ) from error
 
     try:
         result = json.loads(body)
@@ -527,12 +562,11 @@ def main():
     )
 
     try:
-        wait_until_7_kst()
-
         now_kst = datetime.now(KST)
         today = now_kst.date()
         tomorrow = today + timedelta(days=1)
 
+        # 1. 데이터를 먼저 수집·가공 (재시도가 발생해도 7시 전에 미리 완료)
         events = download_calendar(
             today=today,
             tomorrow=tomorrow,
@@ -545,13 +579,15 @@ def main():
             events=events,
         )
 
+        # 2. 예약 실행일 경우 한국시간 오전 7시 정각까지 대기 후 즉시 발송
+        wait_until_7_kst()
+
         for message in messages:
             telegram_send(
                 bot_token,
                 chat_id,
                 message,
             )
-
             time.sleep(1)
 
         print(
